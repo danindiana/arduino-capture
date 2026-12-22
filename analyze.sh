@@ -5,27 +5,36 @@
 set -euo pipefail
 
 if [[ $# -lt 1 ]]; then
-    echo "Usage: $0 <logfile>"
-    echo "  The log file should be in the format produced by arduino-capture:"
-    echo "  <unix_timestamp> <string>"
-    echo "  one entry per line."
+    echo "Usage: $0 <logfile>" >&2
+    echo "  The log file should be in the format produced by arduino-capture:" >&2
+    echo "  <unix_timestamp> <string>" >&2
+    echo "  one entry per line." >&2
     exit 1
 fi
 
 FILE="$1"
 SEP="────────────────────────────────────────────────────"
 
-if [[ ! -f "$FILE" ]]; then
-    echo "File not found: $FILE"
+if [[ ! -f "$FILE" || ! -r "$FILE" ]]; then
+    echo "File not found or not readable: $FILE" >&2
     exit 1
 fi
+
+FREQ_TMP=""
+cleanup() {
+    if [[ -n "$FREQ_TMP" ]]; then
+        rm -f "$FREQ_TMP"
+    fi
+}
+trap cleanup EXIT
 
 echo "$SEP"
 echo "  arduino-capture log analysis: $FILE"
 echo "$SEP"
 
-TOTAL=$(wc -l < "$FILE")
-CLEAN=$(grep -cE '^[0-9]+ [0-9A-Za-z]{16}$' "$FILE" || echo 0)
+TOTAL=$(awk 'END { print NR + 0 }' < "$FILE")
+CLEAN=$(grep -cE '^[0-9]+ [0-9A-Za-z]{16}$' < "$FILE" || true)
+CLEAN="${CLEAN:-0}"
 NOISE=$(( TOTAL - CLEAN ))
 
 echo "  Total records  : $TOTAL"
@@ -38,18 +47,30 @@ if [[ "$CLEAN" -eq 0 ]]; then
     exit 0
 fi
 
-# Timestamps
-FIRST_TS=$(grep -E '^[0-9]+ [0-9A-Za-z]{16}$' "$FILE" | head -1 | awk '{print $1}')
-LAST_TS=$(grep -E '^[0-9]+ [0-9A-Za-z]{16}$' "$FILE" | tail -1 | awk '{print $1}')
+# Extract first and last clean timestamps in a single pass (avoids SIGPIPE under pipefail)
+read -r FIRST_TS LAST_TS < <(
+    awk '$0 == $1 " " $2 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9A-Za-z]+$/ && length($2) == 16 {
+        if (!seen) { first = $1; seen = 1 }
+        last = $1
+    }
+    END { print first, last }' < "$FILE"
+)
+
 ELAPSED=$(( LAST_TS - FIRST_TS ))
-FIRST_DATE=$(date -d "@$FIRST_TS" '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || date -r "$FIRST_TS" '+%Y-%m-%d %H:%M:%S UTC')
-LAST_DATE=$(date -d "@$LAST_TS"  '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null || date -r "$LAST_TS"  '+%Y-%m-%d %H:%M:%S UTC')
+FIRST_DATE=$(date -u -d "@$FIRST_TS" '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null \
+    || date -u -r "$FIRST_TS" '+%Y-%m-%d %H:%M:%S UTC')
+LAST_DATE=$(date -u -d "@$LAST_TS" '+%Y-%m-%d %H:%M:%S UTC' 2>/dev/null \
+    || date -u -r "$LAST_TS" '+%Y-%m-%d %H:%M:%S UTC')
 
 echo ""
 echo "  Timespan"
 echo "  ┌─ first : $FIRST_DATE  ($FIRST_TS)"
 echo "  └─ last  : $LAST_DATE  ($LAST_TS)"
-echo "  Elapsed  : ${ELAPSED}s  (~$(( ELAPSED / 60 ))m $(( ELAPSED % 60 ))s)"
+if [[ "$ELAPSED" -ge 0 ]]; then
+    echo "  Elapsed  : ${ELAPSED}s  (~$(( ELAPSED / 60 ))m $(( ELAPSED % 60 ))s)"
+else
+    echo "  Elapsed  : ${ELAPSED}s  (warning: non-monotonic timestamps)"
+fi
 
 # Rate
 if [[ "$ELAPSED" -gt 0 ]]; then
@@ -72,40 +93,43 @@ fi
 # String length distribution
 echo ""
 echo "  String length distribution:"
-awk '{print length($2)}' "$FILE" | sort -n | uniq -c \
-    | awk '{printf "    length %3d: %4d occurrences\n", $2, $1}'
+awk '{ print length($2) }' < "$FILE" | sort -n | uniq -c \
+    | awk '{ printf "    length %3d: %4d occurrences\n", $2, $1 }'
 
-# Character frequency
+# Character frequency (using private mktemp file, cleaned up via trap)
 echo ""
 echo "  Character frequency:"
-grep -E '^[0-9]+ [0-9A-Za-z]{16}$' "$FILE" | awk '{print $2}' | fold -w1 | sort | uniq -c | sort -rn \
-    | awk 'BEGIN{tot=0} {tot+=$1} END{} 1' \
-    | awk '{print $1, $2}' > /tmp/_ac_freq.txt
+FREQ_TMP=$(mktemp "${TMPDIR:-/tmp}/arduino_capture_freq_XXXXXX.txt")
+awk '$0 == $1 " " $2 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9A-Za-z]+$/ && length($2) == 16 { print $2 }' < "$FILE" \
+    | fold -w1 | sort | uniq -c | sort -rn \
+    | awk '{ print $1, $2 }' > "$FREQ_TMP"
 
-TOTAL_CHARS=$(awk '{s+=$1}END{print s}' /tmp/_ac_freq.txt)
+TOTAL_CHARS=$(awk '{ s += $1 } END { print s + 0 }' < "$FREQ_TMP")
 
 echo "  Total chars sampled: $TOTAL_CHARS  (expected uniform across 62)"
 EXPECTED=$(( TOTAL_CHARS / 62 ))
 echo "  Expected per char (uniform): ~$EXPECTED"
 echo ""
 echo "  Top 10 most frequent:"
-head -10 /tmp/_ac_freq.txt | awk -v tot="$TOTAL_CHARS" \
-    '{printf "    %s: %4d  (%.1f%%)\n", $2, $1, ($1/tot)*100}'
+awk -v tot="$TOTAL_CHARS" 'NR <= 10 && tot > 0 {
+    printf "    %s: %4d  (%.1f%%)\n", $2, $1, ($1 / tot) * 100
+}' < "$FREQ_TMP"
 echo ""
 echo "  Bottom 10 least frequent:"
-tail -10 /tmp/_ac_freq.txt | sort -n | awk -v tot="$TOTAL_CHARS" \
-    '{printf "    %s: %4d  (%.1f%%)\n", $2, $1, ($1/tot)*100}'
+tail -n 10 "$FREQ_TMP" | sort -n | awk -v tot="$TOTAL_CHARS" 'tot > 0 {
+    printf "    %s: %4d  (%.1f%%)\n", $2, $1, ($1 / tot) * 100
+}'
 
-rm -f /tmp/_ac_freq.txt
-
-# Sample output
+# Sample output (single awk pass avoids grep|head SIGPIPE under pipefail)
 echo ""
 echo "  Sample strings (first 5 clean):"
-grep -E '^[0-9]+ [0-9A-Za-z]{16}$' "$FILE" | head -5 \
-    | awk '{printf "    %s  %s\n", $1, $2}'
+awk '$0 == $1 " " $2 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9A-Za-z]+$/ && length($2) == 16 {
+    count++
+    if (count <= 5) printf "    %s  %s\n", $1, $2
+}' < "$FILE"
 echo ""
 echo "  Sample strings (last 5 clean):"
-grep -E '^[0-9]+ [0-9A-Za-z]{16}$' "$FILE" | tail -5 \
-    | awk '{printf "    %s  %s\n", $1, $2}'
+awk '$0 == $1 " " $2 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9A-Za-z]+$/ && length($2) == 16 { print $1, $2 }' < "$FILE" | tail -n 5 \
+    | awk '{ printf "    %s  %s\n", $1, $2 }'
 
 echo "$SEP"
